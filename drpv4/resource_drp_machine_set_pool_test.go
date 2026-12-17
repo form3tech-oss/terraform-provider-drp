@@ -235,7 +235,12 @@ func TestAccResourceMachineSetPool_machineGone(t *testing.T) {
 						pool_id = "` + pool + `_b"
 					}
 				`,
-				Check: tfresource.TestCheckNoResourceAttr("drp_machine_set_pool.test", "id"),
+				Check: func(s *terraform.State) error {
+					if _, ok := s.RootModule().Resources["drp_machine_set_pool.test"]; ok {
+						return fmt.Errorf("drp_machine_set_pool.test still in state after its machine was deleted")
+					}
+					return nil
+				},
 			},
 		},
 	})
