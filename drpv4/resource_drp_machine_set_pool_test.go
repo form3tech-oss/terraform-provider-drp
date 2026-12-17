@@ -1,0 +1,242 @@
+package drpv4
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	tfresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/pborman/uuid"
+	"gitlab.com/rackn/provision/v4/api"
+	"gitlab.com/rackn/provision/v4/models"
+)
+
+func TestMachineSetPoolSchema(t *testing.T) {
+	r := NewMachineSetPoolResource()
+	resp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("schema diagnostics: %v", resp.Diagnostics)
+	}
+
+	attr := func(name string) schema.StringAttribute {
+		t.Helper()
+		a, ok := resp.Schema.Attributes[name].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("attribute %q missing or not a string", name)
+		}
+		return a
+	}
+
+	machineID := attr("machine_id")
+	if !machineID.Optional || !machineID.Computed || machineID.DeprecationMessage != "" {
+		t.Errorf("machine_id: want optional+computed and not deprecated, got %+v", machineID)
+	}
+	name := attr("name")
+	if name.Required || !name.Optional || name.DeprecationMessage == "" {
+		t.Errorf("name: want optional and deprecated, got %+v", name)
+	}
+	if address := attr("address"); !address.Computed || address.DeprecationMessage == "" {
+		t.Errorf("address: want computed and deprecated, got %+v", address)
+	}
+
+	v, ok := r.(resource.ResourceWithConfigValidators)
+	if !ok {
+		t.Fatal("resource does not implement ConfigValidators")
+	}
+	if got := len(v.ConfigValidators(context.Background())); got != 1 {
+		t.Errorf("want 1 config validator, got %d", got)
+	}
+}
+
+func testAccClient(t *testing.T) *api.Client {
+	t.Helper()
+	endpoint := os.Getenv("RS_ENDPOINT")
+	var (
+		c   *api.Client
+		err error
+	)
+	if token := os.Getenv("RS_TOKEN"); token != "" {
+		c, err = api.TokenSession(endpoint, token)
+	} else {
+		user, pass, _ := strings.Cut(os.Getenv("RS_KEY"), ":")
+		c, err = api.UserSession(endpoint, user, pass)
+	}
+	if err != nil {
+		t.Fatalf("create DRP session: %s", err)
+	}
+	return c
+}
+
+// testAccCreateMachine creates a bare machine in DRP and returns it. The
+// machine is deleted when the test ends, if it still exists.
+func testAccCreateMachine(t *testing.T, name string) *models.Machine {
+	t.Helper()
+	c := testAccClient(t)
+	m := &models.Machine{}
+	m.Fill()
+	m.Name = name
+	m.Uuid = uuid.NewRandom()
+	if err := c.CreateModel(m); err != nil {
+		t.Fatalf("create machine %s: %s", name, err)
+	}
+	t.Cleanup(func() { _, _ = c.DeleteModel("machines", m.Uuid.String()) })
+	return m
+}
+
+func testAccMachinePool(t *testing.T, id, want string) error {
+	mo, err := testAccClient(t).GetModel("machines", id)
+	if err != nil {
+		return err
+	}
+	if got := mo.(*models.Machine).Pool; got != want {
+		return fmt.Errorf("machine %s pool: want %q, got %q", id, want, got)
+	}
+	return nil
+}
+
+func testAccMachineSetPoolConfig(pool, lookup string) string {
+	return fmt.Sprintf(`
+		resource "drp_pool" "a" {
+			pool_id = "%[1]s_a"
+		}
+
+		resource "drp_pool" "b" {
+			pool_id = "%[1]s_b"
+		}
+
+		resource "drp_machine_set_pool" "test" {
+			%[2]s
+		}
+	`, pool, lookup)
+}
+
+// testAccSetPoolMachine skips unless acceptance tests are enabled, then
+// creates a machine for the test to move between pools.
+func testAccSetPoolMachine(t *testing.T) (*models.Machine, string) {
+	t.Helper()
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance tests skipped unless TF_ACC is set")
+	}
+	testAccPreCheck(t)
+	suffix := accRandomSuffix(10)
+	return testAccCreateMachine(t, "tfmachine-"+suffix), "tfpool_" + suffix
+}
+
+func TestAccResourceMachineSetPool_machineID(t *testing.T) {
+	m, pool := testAccSetPoolMachine(t)
+	id := m.Uuid.String()
+
+	tfresource.Test(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			return testAccMachinePool(t, id, "default")
+		},
+		Steps: []tfresource.TestStep{
+			{
+				Config: testAccMachineSetPoolConfig(pool, fmt.Sprintf(`
+					machine_id = "%s"
+					pool       = drp_pool.a.pool_id
+				`, id)),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("drp_machine_set_pool.test", "id", id),
+					tfresource.TestCheckResourceAttr("drp_machine_set_pool.test", "machine_id", id),
+					tfresource.TestCheckResourceAttr("drp_machine_set_pool.test", "name", m.Name),
+					tfresource.TestCheckResourceAttr("drp_machine_set_pool.test", "pool", pool+"_a"),
+					func(*terraform.State) error { return testAccMachinePool(t, id, pool+"_a") },
+				),
+			},
+			{
+				// Changing the pool must patch the machine in place.
+				Config: testAccMachineSetPoolConfig(pool, fmt.Sprintf(`
+					machine_id = "%s"
+					pool       = drp_pool.b.pool_id
+				`, id)),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("drp_machine_set_pool.test", plancheck.ResourceActionUpdate),
+					},
+				},
+				Check: func(*terraform.State) error { return testAccMachinePool(t, id, pool+"_b") },
+			},
+		},
+	})
+}
+
+// Switching an existing resource from the deprecated name to machine_id must
+// not replace it.
+func TestAccResourceMachineSetPool_nameToMachineID(t *testing.T) {
+	m, pool := testAccSetPoolMachine(t)
+	id := m.Uuid.String()
+
+	tfresource.Test(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			return testAccMachinePool(t, id, "default")
+		},
+		Steps: []tfresource.TestStep{
+			{
+				Config: testAccMachineSetPoolConfig(pool, fmt.Sprintf(`
+					name = "%s"
+					pool = drp_pool.a.pool_id
+				`, m.Name)),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr("drp_machine_set_pool.test", "id", id),
+					tfresource.TestCheckResourceAttr("drp_machine_set_pool.test", "machine_id", id),
+					func(*terraform.State) error { return testAccMachinePool(t, id, pool+"_a") },
+				),
+			},
+			{
+				Config: testAccMachineSetPoolConfig(pool, fmt.Sprintf(`
+					machine_id = "%s"
+					pool       = drp_pool.a.pool_id
+				`, id)),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+		},
+	})
+}
+
+// Removing the resource after its machine was deleted outside Terraform must
+// succeed and clean it out of state.
+func TestAccResourceMachineSetPool_machineGone(t *testing.T) {
+	m, pool := testAccSetPoolMachine(t)
+	id := m.Uuid.String()
+
+	tfresource.Test(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []tfresource.TestStep{
+			{
+				Config: testAccMachineSetPoolConfig(pool, fmt.Sprintf(`
+					machine_id = "%s"
+					pool       = drp_pool.a.pool_id
+				`, id)),
+			},
+			{
+				PreConfig: func() {
+					if _, err := testAccClient(t).DeleteModel("machines", id); err != nil {
+						t.Fatalf("delete machine %s: %s", id, err)
+					}
+				},
+				Config: `
+					resource "drp_pool" "a" {
+						pool_id = "` + pool + `_a"
+					}
+
+					resource "drp_pool" "b" {
+						pool_id = "` + pool + `_b"
+					}
+				`,
+				Check: tfresource.TestCheckNoResourceAttr("drp_machine_set_pool.test", "id"),
+			},
+		},
+	})
+}

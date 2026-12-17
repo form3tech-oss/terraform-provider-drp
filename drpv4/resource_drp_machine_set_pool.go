@@ -8,7 +8,9 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -20,7 +22,15 @@ import (
 	"gitlab.com/rackn/provision/v4/models"
 )
 
-var _ resource.Resource = (*machineSetPoolResource)(nil)
+const (
+	machineSetPoolNameDeprecation    = "Use machine_id instead. The name attribute will be removed in a future major release."
+	machineSetPoolAddressDeprecation = "The address attribute is deprecated and will be removed in a future major release."
+)
+
+var (
+	_ resource.Resource                     = (*machineSetPoolResource)(nil)
+	_ resource.ResourceWithConfigValidators = (*machineSetPoolResource)(nil)
+)
 
 type machineSetPoolResource struct {
 	client *Config
@@ -34,6 +44,15 @@ func (r *machineSetPoolResource) Metadata(_ context.Context, _ resource.Metadata
 	resp.TypeName = "drp_machine_set_pool"
 }
 
+func (r *machineSetPoolResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
+	return []resource.ConfigValidator{
+		resourcevalidator.ExactlyOneOf(
+			path.MatchRoot("machine_id"),
+			path.MatchRoot("name"),
+		),
+	}
+}
+
 func (r *machineSetPoolResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Attributes: map[string]schema.Attribute{
@@ -45,6 +64,16 @@ func (r *machineSetPoolResource) Schema(_ context.Context, _ resource.SchemaRequ
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
+			"machine_id": schema.StringAttribute{
+				Optional:            true,
+				Computed:            true,
+				Description:         "UUID of the Digital Rebar machine to move into the pool.",
+				MarkdownDescription: "UUID of the Digital Rebar machine to move into the pool.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
 			"pool": schema.StringAttribute{
 				Optional:            true,
 				Computed:            true,
@@ -53,17 +82,21 @@ func (r *machineSetPoolResource) Schema(_ context.Context, _ resource.SchemaRequ
 				MarkdownDescription: "Which pool to add the machine to.",
 			},
 			"name": schema.StringAttribute{
-				Required:            true,
-				Description:         "Machine name.",
-				MarkdownDescription: "Machine name.",
+				Optional:            true,
+				Computed:            true,
+				Description:         "Machine name. Deprecated: " + machineSetPoolNameDeprecation,
+				MarkdownDescription: "Machine name. **Deprecated:** " + machineSetPoolNameDeprecation,
+				DeprecationMessage:  machineSetPoolNameDeprecation,
 				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
 			"address": schema.StringAttribute{
 				Computed:            true,
-				Description:         "Digital Rebar Machine.Address.",
-				MarkdownDescription: "Digital Rebar Machine.Address.",
+				Description:         "Digital Rebar Machine.Address. Deprecated: " + machineSetPoolAddressDeprecation,
+				MarkdownDescription: "Digital Rebar Machine.Address. **Deprecated:** " + machineSetPoolAddressDeprecation,
+				DeprecationMessage:  machineSetPoolAddressDeprecation,
 			},
 		},
 	}
@@ -74,10 +107,49 @@ func (r *machineSetPoolResource) Configure(_ context.Context, req resource.Confi
 }
 
 type machineSetPoolResourceModel struct {
-	ID      types.String `tfsdk:"id"`
-	Pool    types.String `tfsdk:"pool"`
-	Name    types.String `tfsdk:"name"`
-	Address types.String `tfsdk:"address"`
+	ID        types.String `tfsdk:"id"`
+	MachineID types.String `tfsdk:"machine_id"`
+	Pool      types.String `tfsdk:"pool"`
+	Name      types.String `tfsdk:"name"`
+	Address   types.String `tfsdk:"address"`
+}
+
+// resolveMachine finds the machine by machine_id, falling back to the
+// deprecated name lookup when machine_id is not set.
+func (r *machineSetPoolResource) resolveMachine(ctx context.Context, m *machineSetPoolResourceModel) (*models.Machine, error) {
+	if id := m.MachineID.ValueString(); id != "" {
+		mo, err := r.client.session.GetModel("machines", id)
+		if err != nil {
+			return nil, fmt.Errorf("unable to get machine %s: %w", id, err)
+		}
+		return mo.(*models.Machine), nil
+	}
+
+	name := m.Name.ValueString()
+	tflog.Warn(ctx, "looking up machine by deprecated name attribute; use machine_id instead", map[string]interface{}{"name": name})
+	mo, err := r.client.session.ListModel("machines", "Name", name)
+	if err != nil {
+		return nil, fmt.Errorf("unable to get machine %s: %w", name, err)
+	}
+	if len(mo) != 1 {
+		return nil, fmt.Errorf("unable to get machine %s: expected exactly one match, found %d", name, len(mo))
+	}
+	return mo[0].(*models.Machine), nil
+}
+
+// setPool patches the machine's pool.
+func (r *machineSetPoolResource) setPool(uuid, pool string) (*models.Machine, error) {
+	var patcher jp.Patcher
+	patcher.Replace(jp.Ptr("/Pool"), pool)
+	patch, err := patcher.Patch()
+	if err != nil {
+		return nil, fmt.Errorf("build patch: %w", err)
+	}
+	mr := &models.Machine{}
+	if err := r.client.session.Req().Patch(patch).UrlFor("machines", uuid).Do(mr); err != nil {
+		return nil, fmt.Errorf("error setting pool %s: %w", pool, err)
+	}
+	return mr, nil
 }
 
 func (r *machineSetPoolResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -94,36 +166,32 @@ func (r *machineSetPoolResource) Create(ctx context.Context, req resource.Create
 	if pool == "" {
 		pool = "default"
 	}
-	name := plan.Name.ValueString()
 
-	mo, err := r.client.session.ListModel("machines", "Name", name)
-	if err != nil || len(mo) != 1 {
-		resp.Diagnostics.AddError("Machine lookup failed", fmt.Sprintf("unable to get machine %s", name))
+	machineObject, err := r.resolveMachine(ctx, &plan)
+	if err != nil {
+		resp.Diagnostics.AddError("Machine lookup failed", err.Error())
 		return
 	}
-	machineObject := mo[0].(*models.Machine)
-	tflog.Debug(ctx, "resolved machine", map[string]interface{}{"uuid": machineObject.Uuid.String(), "address": machineObject.Address.String()})
+	uuid := machineObject.Uuid.String()
+	tflog.Debug(ctx, "resolved machine", map[string]interface{}{"uuid": uuid, "address": machineObject.Address.String()})
 
-	plan.ID = types.StringValue(machineObject.Uuid.String())
-	plan.Address = types.StringValue(machineObject.Address.String())
+	plan.ID = types.StringValue(uuid)
+	plan.MachineID = types.StringValue(uuid)
+	plan.Name = types.StringValue(machineObject.Name)
 
 	if machineObject.Pool != pool {
-		var patcher jp.Patcher
-		patcher.Replace(jp.Ptr("/Pool"), pool)
-		patch, err := patcher.Patch()
-		if err != nil {
-			resp.Diagnostics.AddError("Set pool failed", fmt.Sprintf("build patch: %s", err))
-			return
-		}
-		reqm := r.client.session.Req().Patch(patch).UrlFor("machines", machineObject.Uuid.String())
-		mr := models.Machine{}
-		if err := reqm.Do(&mr); err != nil {
-			resp.Diagnostics.AddError("Set pool failed", fmt.Sprintf("error setting pool %s: %s", pool, err))
+		if _, err := r.setPool(uuid, pool); err != nil {
+			resp.Diagnostics.AddError("Set pool failed", err.Error())
 			return
 		}
 	}
 
-	r.readMachineSetPool(ctx, plan.ID.ValueString(), &plan, &resp.Diagnostics)
+	if !r.readMachineSetPool(ctx, &plan, &resp.Diagnostics) {
+		if !resp.Diagnostics.HasError() {
+			resp.Diagnostics.AddError("Set pool failed", fmt.Sprintf("machine %s disappeared after setting pool", uuid))
+		}
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -136,38 +204,75 @@ func (r *machineSetPoolResource) Read(ctx context.Context, req resource.ReadRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.readMachineSetPool(ctx, state.ID.ValueString(), &state, &resp.Diagnostics)
+	if !r.readMachineSetPool(ctx, &state, &resp.Diagnostics) {
+		if !resp.Diagnostics.HasError() {
+			resp.State.RemoveResource(ctx)
+		}
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-func (r *machineSetPoolResource) readMachineSetPool(_ context.Context, uuid string, m *machineSetPoolResourceModel, diags *diag.Diagnostics) {
+// readMachineSetPool refreshes computed attributes from the machine. It
+// returns false when the machine no longer exists or the read failed.
+func (r *machineSetPoolResource) readMachineSetPool(_ context.Context, m *machineSetPoolResourceModel, diags *diag.Diagnostics) bool {
+	uuid := m.ID.ValueString()
 	if uuid == "" {
-		return
+		return false
 	}
 	mo, err := r.client.session.GetModel("machines", uuid)
 	if err != nil {
-		if isNotFound(err) {
-			m.ID = types.StringNull()
-			return
+		if !isNotFound(err) {
+			diags.AddError("Read failed", fmt.Sprintf("error reading machine set pool: %s", err))
 		}
-		diags.AddError("Read failed", fmt.Sprintf("error reading machine set pool: %s", err))
-		return
+		return false
 	}
 	machineObject := mo.(*models.Machine)
+	// Backfill machine_id for state written before the attribute existed.
+	if m.MachineID.IsNull() || m.MachineID.IsUnknown() || m.MachineID.ValueString() == "" {
+		m.MachineID = types.StringValue(uuid)
+	}
+	if m.Name.IsNull() || m.Name.IsUnknown() {
+		m.Name = types.StringValue(machineObject.Name)
+	}
+	m.Pool = types.StringValue(machineObject.Pool)
 	m.Address = types.StringValue(machineObject.Address.String())
+	return true
 }
 
 func (r *machineSetPoolResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	if r.client == nil {
 		return
 	}
-	var state machineSetPoolResourceModel
+	var plan, state machineSetPoolResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.readMachineSetPool(ctx, state.ID.ValueString(), &state, &resp.Diagnostics)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+
+	plan.ID = state.ID
+	plan.MachineID = state.ID
+	uuid := state.ID.ValueString()
+
+	pool := plan.Pool.ValueString()
+	if pool == "" {
+		pool = "default"
+	}
+	if pool != state.Pool.ValueString() {
+		if _, err := r.setPool(uuid, pool); err != nil {
+			resp.Diagnostics.AddError("Set pool failed", err.Error())
+			return
+		}
+	}
+
+	if !r.readMachineSetPool(ctx, &plan, &resp.Diagnostics) {
+		if !resp.Diagnostics.HasError() {
+			resp.Diagnostics.AddError("Update failed", fmt.Sprintf("machine %s not found", uuid))
+		}
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
 func (r *machineSetPoolResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -184,17 +289,24 @@ func (r *machineSetPoolResource) Delete(ctx context.Context, req resource.Delete
 		return
 	}
 
-	var patcher jp.Patcher
-	patcher.Replace(jp.Ptr("/Pool"), "default")
-	patch, err := patcher.Patch()
-	if err != nil {
-		resp.Diagnostics.AddError("Delete failed", fmt.Sprintf("build patch: %s", err))
+	// If the machine is already gone there is nothing to reset: return without
+	// error so Terraform drops the resource from state.
+	if _, err := r.client.session.GetModel("machines", uuid); err != nil {
+		if isNotFound(err) {
+			tflog.Info(ctx, "machine no longer exists; removing drp_machine_set_pool from state", map[string]interface{}{"uuid": uuid})
+			return
+		}
+		resp.Diagnostics.AddError("Delete failed", fmt.Sprintf("error reading machine %s: %s", uuid, err))
 		return
 	}
-	reqm := r.client.session.Req().Patch(patch).UrlFor("machines", uuid)
-	mr := models.Machine{}
-	if err := reqm.Do(&mr); err != nil {
-		resp.Diagnostics.AddError("Delete failed", fmt.Sprintf("error setting pool default: %s", err))
+
+	mr, err := r.setPool(uuid, "default")
+	if err != nil {
+		if isNotFound(err) {
+			tflog.Info(ctx, "machine no longer exists; removing drp_machine_set_pool from state", map[string]interface{}{"uuid": uuid})
+			return
+		}
+		resp.Diagnostics.AddError("Delete failed", err.Error())
 		return
 	}
 	if mr.Pool != "default" {
