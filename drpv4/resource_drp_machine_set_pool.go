@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -16,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"gitlab.com/rackn/jp"
@@ -69,6 +71,9 @@ func (r *machineSetPoolResource) Schema(_ context.Context, _ resource.SchemaRequ
 				Computed:            true,
 				Description:         "UUID of the Digital Rebar machine to move into the pool.",
 				MarkdownDescription: "UUID of the Digital Rebar machine to move into the pool.",
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 					stringplanmodifier.RequiresReplace(),
@@ -87,6 +92,9 @@ func (r *machineSetPoolResource) Schema(_ context.Context, _ resource.SchemaRequ
 				Description:         "Machine name. Deprecated: " + machineSetPoolNameDeprecation,
 				MarkdownDescription: "Machine name. **Deprecated:** " + machineSetPoolNameDeprecation,
 				DeprecationMessage:  machineSetPoolNameDeprecation,
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 					stringplanmodifier.RequiresReplace(),

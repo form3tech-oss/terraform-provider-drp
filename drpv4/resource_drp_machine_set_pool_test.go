@@ -7,8 +7,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	tfresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -244,4 +250,107 @@ func TestAccResourceMachineSetPool_machineGone(t *testing.T) {
 			},
 		},
 	})
+}
+
+func TestMachineSetPoolSchemaRejectsEmptyLookup(t *testing.T) {
+	ctx := context.Background()
+	resp := &resource.SchemaResponse{}
+	NewMachineSetPoolResource().Schema(ctx, resource.SchemaRequest{}, resp)
+
+	for _, name := range []string{"machine_id", "name"} {
+		a := resp.Schema.Attributes[name].(schema.StringAttribute)
+		var diags diag.Diagnostics
+		for _, v := range a.Validators {
+			vresp := &validator.StringResponse{}
+			v.ValidateString(ctx, validator.StringRequest{
+				Path:        path.Root(name),
+				ConfigValue: types.StringValue(""),
+			}, vresp)
+			diags.Append(vresp.Diagnostics...)
+		}
+		if !diags.HasError() {
+			t.Errorf("%s: want an error for an empty value", name)
+		}
+	}
+}
+
+// testAccSetPoolResource returns the resource wired to the test DRP server,
+// plus an empty state for it, so Read and Delete can be called directly.
+func testAccSetPoolResource(t *testing.T, c *api.Client) (*machineSetPoolResource, tfsdk.State) {
+	t.Helper()
+	ctx := context.Background()
+	r := &machineSetPoolResource{client: &Config{session: c}}
+	resp := &resource.SchemaResponse{}
+	r.Schema(ctx, resource.SchemaRequest{}, resp)
+	return r, tfsdk.State{
+		Schema: resp.Schema,
+		Raw:    tftypes.NewValue(resp.Schema.Type().TerraformType(ctx), nil),
+	}
+}
+
+// State written before machine_id existed has no machine_id. Read must
+// backfill it from id, so moving a config from name to machine_id plans no
+// replacement.
+func TestAccResourceMachineSetPool_readBackfillsMachineID(t *testing.T) {
+	m, _ := testAccSetPoolMachine(t)
+	id := m.Uuid.String()
+	ctx := context.Background()
+	r, state := testAccSetPoolResource(t, testAccClient(t))
+
+	diags := state.Set(ctx, &machineSetPoolResourceModel{
+		ID:        types.StringValue(id),
+		MachineID: types.StringNull(),
+		Name:      types.StringValue(m.Name),
+		Pool:      types.StringValue("default"),
+		Address:   types.StringNull(),
+	})
+	if diags.HasError() {
+		t.Fatalf("build state: %v", diags)
+	}
+
+	resp := &resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("read: %v", resp.Diagnostics)
+	}
+	var got machineSetPoolResourceModel
+	if diags := resp.State.Get(ctx, &got); diags.HasError() {
+		t.Fatalf("get state: %v", diags)
+	}
+	if got.MachineID.ValueString() != id {
+		t.Errorf("machine_id: want %q, got %q", id, got.MachineID.ValueString())
+	}
+	if got.Name.ValueString() != m.Name {
+		t.Errorf("name: want %q, got %q", m.Name, got.Name.ValueString())
+	}
+}
+
+// Delete must succeed when the machine is already gone, so Terraform can drop
+// the resource from state even when it was not refreshed first.
+func TestAccResourceMachineSetPool_deleteMachineGone(t *testing.T) {
+	m, _ := testAccSetPoolMachine(t)
+	id := m.Uuid.String()
+	ctx := context.Background()
+	c := testAccClient(t)
+	r, state := testAccSetPoolResource(t, c)
+
+	diags := state.Set(ctx, &machineSetPoolResourceModel{
+		ID:        types.StringValue(id),
+		MachineID: types.StringValue(id),
+		Name:      types.StringValue(m.Name),
+		Pool:      types.StringValue("default"),
+		Address:   types.StringNull(),
+	})
+	if diags.HasError() {
+		t.Fatalf("build state: %v", diags)
+	}
+	if _, err := c.DeleteModel("machines", id); err != nil {
+		t.Fatalf("delete machine %s: %s", id, err)
+	}
+
+	resp := &resource.DeleteResponse{State: state}
+	r.Delete(ctx, resource.DeleteRequest{State: state}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("delete with machine gone: %v", resp.Diagnostics)
+	}
 }
