@@ -64,4 +64,4 @@ jobs:
           RS_KEY: rocketskates:r0cketsk8ts
           RS_DISABLE_DNS: true
         run: |
-          go test -v ./drpv4 -cover -timeout 30m -count 1
+          go test -v ./... -cover -timeout 30m -count 1
