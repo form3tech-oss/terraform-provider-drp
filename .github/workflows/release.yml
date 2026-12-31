@@ -38,4 +38,8 @@ jobs:
         env:
           # GitHub sets the GITHUB_TOKEN secret automatically.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Release the tag that triggered this run. Without it GoReleaser picks
+          # one of the tags on HEAD itself, and a final tag that shares a commit
+          # with an rc tag (e.g. v3.1.0 and v3.1.0-rc.3) resolves to the rc.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
           # GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
